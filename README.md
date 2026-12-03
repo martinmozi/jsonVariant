@@ -1,12 +1,17 @@
-jsonVariant is a generic C++ header-only library for deserializing JSON strings to the recursive variants and serializing recursive variants to JSON strings
+jsonVariant is a generic C++ library for deserializing JSON strings to the recursive variants and serializing recursive variants to JSON strings
 
 # Installation
 
-Copy the header file into your project or use cmake for installing header to your system folders
+The library consists of the header `include/jsonVariant.h` and the source `src/jsonVariant.cpp`. Either add both files to your project, or build and install the library with cmake (static by default, use `-DBUILD_SHARED_LIBS=ON` for a shared one) and link it:
+
+```cmake
+find_package(jsonVariant REQUIRED)
+target_link_libraries(yourTarget PRIVATE jsonVariant::jsonVariant)
+```
 
 # Prerequisities
 
-No addtional dependencies except C++ standard libraries.
+No addtional dependencies except C++ standard libraries. C++20 compiler is required.
 
 # Build & Install
 
@@ -18,7 +23,7 @@ No addtional dependencies except C++ standard libraries.
 Read json string to recursive variant structure. For advanced json schema validation and parsing with generic approach see [examples](https://github.com/martinmozi/jsonVariant/tree/master/examples/deserialization.cpp)
 
 ```c++
-#include "jsonVariant.hpp"
+#include "jsonVariant.h"
 
 namespace
 {
@@ -88,7 +93,7 @@ Create recursive structure and than flush it as json string
 
 ```c++
 
-#include "jsonVariant.hpp"
+#include "jsonVariant.h"
 
 namespace
 {
@@ -142,3 +147,6 @@ int main()
 }
 
 ```
+
+# Known issues
+- **Escaping in keys:** map keys are parsed without escape handling, e.g. `"a\"b"` as a key is not parsed correctly.

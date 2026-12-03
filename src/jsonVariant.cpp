@@ -1,7 +1,14 @@
 #include "jsonVariant.h"
 #include <regex>
 #include <stdexcept>
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <clocale>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <ostream>
 #include <set>
@@ -39,10 +46,111 @@ namespace JsonSerializationInternal
                 case '\t': out += "\\t";  break;
                 case '\b': out += "\\b";  break;
                 case '\f': out += "\\f";  break;
-                default:   out += c;
+                default:
+                    if (static_cast<unsigned char>(c) < 0x20)
+                    {
+                        const char* hexDigits = "0123456789abcdef";
+                        out += "\\u00";
+                        out += hexDigits[c >> 4];
+                        out += hexDigits[c & 0x0F];
+                    }
+                    else
+                        out += c;
                 }
             }
             return out;
+        }
+
+        inline bool isNumberChar(char c)
+        {
+            return std::isdigit(static_cast<unsigned char>(c)) || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E';
+        }
+
+        // shortest round-trip representation, independent of the C locale
+        std::string numberToJson(double d)
+        {
+            if (!std::isfinite(d))
+                return "null"; // JSON has no NaN/Infinity
+
+            char buffer[32];
+#if defined(__cpp_lib_to_chars)
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), d);
+            return std::string(buffer, result.ptr);
+#else
+            std::snprintf(buffer, sizeof(buffer), "%.15g", d);
+            if (std::strtod(buffer, nullptr) != d)
+                std::snprintf(buffer, sizeof(buffer), "%.17g", d);
+
+            std::string out(buffer);
+            std::replace(out.begin(), out.end(), *std::localeconv()->decimal_point, '.');
+            return out;
+#endif
+        }
+
+        // p points to the first of 4 hex digits
+        uint32_t readHex4(const char* p)
+        {
+            uint32_t value = 0;
+            for (int i = 0; i < 4; ++i)
+            {
+                const char c = p[i];
+                if (!std::isxdigit(static_cast<unsigned char>(c)))
+                    throw std::runtime_error("Incorrect \\u escaping in string value reading");
+
+                value = value * 16 + static_cast<uint32_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+            }
+
+            return value;
+        }
+
+        // pData points to 'u', on return it points to the last consumed hex digit
+        uint32_t parseUnicodeEscape(const char*& pData)
+        {
+            uint32_t codePoint = readHex4(pData + 1);
+            pData += 4;
+            if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
+                throw std::runtime_error("Unexpected low surrogate in \\u escaping");
+
+            if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
+            {
+                if (pData[1] != '\\' || pData[2] != 'u')
+                    throw std::runtime_error("Missing low surrogate in \\u escaping");
+
+                const uint32_t lowSurrogate = readHex4(pData + 3);
+                if (lowSurrogate < 0xDC00 || lowSurrogate > 0xDFFF)
+                    throw std::runtime_error("Incorrect low surrogate in \\u escaping");
+
+                codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (lowSurrogate - 0xDC00);
+                pData += 6;
+            }
+
+            return codePoint;
+        }
+
+        void appendUtf8(std::string& out, uint32_t codePoint)
+        {
+            if (codePoint < 0x80)
+            {
+                out.push_back(static_cast<char>(codePoint));
+            }
+            else if (codePoint < 0x800)
+            {
+                out.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+                out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+            }
+            else if (codePoint < 0x10000)
+            {
+                out.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+                out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+            }
+            else
+            {
+                out.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+            }
         }
     }
 
@@ -135,7 +243,7 @@ namespace JsonSerializationInternal
             if (c == '\\')  // potentional escaping
             {
                 ++pData;
-                if (pData == nullptr) {
+                if (*pData == '\0') {
                     throw std::runtime_error("Incorrect escaping in string value reading at the end");
                 }
 
@@ -143,6 +251,8 @@ namespace JsonSerializationInternal
                 switch (c) {
                 case '"':  potentionalString.push_back('"'); break;
                 case '\\': potentionalString.push_back('\\'); break;
+                case '/':  potentionalString.push_back('/'); break;
+                case 'u':  appendUtf8(potentionalString, parseUnicodeEscape(pData)); break;
                 case 'n':  potentionalString.push_back('\n'); break;
                 case 'r':  potentionalString.push_back('\r'); break;
                 case 't':  potentionalString.push_back('\t'); break;
@@ -175,10 +285,13 @@ namespace JsonSerializationInternal
         for (int i = 0; i < 4; i++)
         {
             char c = *pData;
+            if (c == '\0')
+                throw std::runtime_error("Unable to parse boolean value");
+
             ++pData;
             if (trueStr[i] != c)
                 t = false;
-            else if (falseStr[i] != c)
+            if (falseStr[i] != c)
                 f = false;
         }
 
@@ -196,10 +309,27 @@ namespace JsonSerializationInternal
 
     double JsonParser::parseNumber(const char*& pData)
     {
-        char* end = nullptr;
-        double result = strtod(pData, &end);
+        const char* end = pData;
+        while (isNumberChar(*end))
+            ++end;
+
         if (end == pData)
             throw std::runtime_error("Invalid number");
+
+        double result = 0;
+#if defined(__cpp_lib_to_chars)
+        const auto [ptr, ec] = std::from_chars(pData, end, result);
+        if (ec != std::errc() || ptr != end)
+            throw std::runtime_error("Invalid number");
+#else
+        // strtod expects the decimal separator of the current C locale
+        std::string token(pData, end);
+        std::replace(token.begin(), token.end(), '.', *std::localeconv()->decimal_point);
+        char* tokenEnd = nullptr;
+        result = std::strtod(token.c_str(), &tokenEnd);
+        if (tokenEnd != token.c_str() + token.size())
+            throw std::runtime_error("Invalid number");
+#endif
         pData = end;
         return result;
     }
@@ -233,7 +363,7 @@ namespace JsonSerializationInternal
             variant = Variant(parseBoolean(pData));
         else if (c == 'n')
             variant = Variant(parseNull(pData));
-        else if (isdigit(c) || c == '.' || c == '-')
+        else if (std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-')
         {
             double d = parseNumber(pData);
             variant = isInteger(d) ? Variant((int)d) : Variant(d);
@@ -324,7 +454,7 @@ namespace JsonSerializationInternal
 
     void JsonParser::fromJson(const std::string& jsonStr, const std::string& jsonSchema, Variant& jsonVariant)
     {
-        Variant schemaVariant, schemaVariantInternal;
+        Variant schemaVariant;
         fromJson(jsonSchema, schemaVariant);
         fromJson(jsonStr, jsonVariant);
         SchemaValidator().validate(schemaVariant, jsonVariant);
@@ -343,6 +473,10 @@ namespace JsonSerializationInternal
 
         skipWhitespace(pData);
         jsonVariant = parseObject(pData);
+
+        skipWhitespace(pData);
+        if (*pData != '\0')
+            throw std::runtime_error("Unexpected characters after the end of json");
     }
     
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -363,18 +497,18 @@ namespace JsonSerializationInternal
         {
             if (required)
             {
-                const auto it = schemaVariantMap.find("$ref");
-                if (it == schemaVariantMap.end())
+                const auto refIt = schemaVariantMap.find("$ref");
+                if (refIt == schemaVariantMap.end() || isRef == nullptr)
                 {
-                    throw std::runtime_error("Missing type in schema");
+                    throw std::runtime_error(std::string("Missing key in schema: ") + key);
                 }
                 else
                 {
-                    if (it->second.type() != Type::String)
+                    if (refIt->second.type() != Type::String)
                         throw std::runtime_error("Expected string for $ref in schema");
 
                     *isRef = true;
-                    return &it->second;
+                    return &refIt->second;
                 }
             }
             else
@@ -493,8 +627,13 @@ namespace JsonSerializationInternal
                 throw std::runtime_error(std::string("Missing map for key: ") + it.first);
 
             auto iter = jsonVariantMap.find(it.first);
-            if (iter == jsonVariantMap.end() && required.find(it.first) != required.end())
-                throw std::runtime_error(std::string("Missing key in map: ") + it.first);
+            if (iter == jsonVariantMap.end())
+            {
+                if (required.find(it.first) != required.end())
+                    throw std::runtime_error(std::string("Missing key in map: ") + it.first);
+
+                continue;
+            }
 
             compare(it.second.toMap(), iter->second, wholeSchemaVariantMap);
         }
@@ -588,15 +727,14 @@ namespace JsonSerializationInternal
         if (pMaxContains && pMaxContains->toInt() < (int)variantVector.size())
             throw std::runtime_error("Too long vector");
 
-        const Variant* pUniqueItems = valueFromMap(schemaVariantMap, "uniqueItems", Type::Number, false);
+        const Variant* pUniqueItems = valueFromMap(schemaVariantMap, "uniqueItems", Type::Bool, false);
         if (pUniqueItems && pUniqueItems->toBool() && variantVector.size() > 1)
         {
-            for (const auto& v : variantVector)
+            for (size_t i = 0; i < variantVector.size(); i++)
             {
-                size_t index = 1;
-                for (size_t i = index; i < variantVector.size(); i++)
+                for (size_t j = i + 1; j < variantVector.size(); j++)
                 {
-                    if (v == variantVector.at(i))
+                    if (variantVector[i] == variantVector[j])
                         throw std::runtime_error("Some items in vector are not unique");
                 }
             }
@@ -633,27 +771,27 @@ namespace JsonSerializationInternal
             std::string exprStr;
             const std::string& format = pFormat->toString();
             if (format == "date-time")
-                exprStr = "xx"; //todo
+                exprStr = ""; //todo
             else if (format == "date")
-                exprStr = "xx"; //todo
+                exprStr = ""; //todo
             else if (format == "time")
-                exprStr = "xx"; //todo
+                exprStr = ""; //todo
             else if (format == "email")
-                exprStr = "xx"; //todo
+                exprStr = R"((?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21\x23-\x5b\x5d-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\[(?:(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9]))\.){3}(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9])|[a-z0-9-]*[a-z0-9]:(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21-\x5a\x53-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])+)\])";
             else if (format == "hostname")
                 exprStr = R"(^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]*[a-zA-Z0-9])\.)*([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9\-]*[A-Za-z0-9])$");
-                else if (format == "ipv4")
-                    exprStr = "^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$";
-                else if (format == "ipv6")
-                    exprStr = R"((([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])))";
+            else if (format == "ipv4")
+                exprStr = R"(^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$)";
+            else if (format == "ipv6")
+                exprStr = R"((([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])))";
             else if (format == "uri")
-                exprStr = R"((?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21\x23-\x5b\x5d-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\[(?:(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9]))\.){3}(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9])|[a-z0-9-]*[a-z0-9]:(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21-\x5a\x53-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])+)\])";
+                exprStr = ""; //todo
             else if (format == "json-pointer") // todo consider this
                 exprStr = "";
 
             if (!exprStr.empty())
             {
-                std::regex expr(pPattern->toString());
+                std::regex expr(exprStr);
                 std::smatch sm;
                 if (!std::regex_match(value, sm, expr))
                     throw std::runtime_error(std::string("String doesn't match the format pattern: ") + format);
@@ -996,6 +1134,7 @@ void Variant::clear()
 void Variant::copyAll(const Variant& value)
 {
     type_ = value.type_;
+    pData_.pData = nullptr;
     switch (type_)
     {
     case Type::Null:
@@ -1043,7 +1182,7 @@ std::string Variant::_toJson() const
         return "null";
 
     case Type::Number:
-        return std::abs(pData_.numberValue - (int64_t)pData_.numberValue) < std::numeric_limits<double>::epsilon() ? std::to_string((int64_t)pData_.numberValue) : std::to_string(pData_.numberValue);
+        return JsonSerializationInternal::numberToJson(pData_.numberValue);
 
     case Type::Bool:
         return pData_.boolValue ? "true" : "false";
@@ -1081,7 +1220,7 @@ std::string Variant::_toJson() const
         {
             std::string resultStr("{");
             for (auto& it : *pJsonVariantMap)
-                resultStr += "\"" + it.first + "\":" + it.second._toJson() + ",";
+                resultStr += "\"" + JsonSerializationInternal::escapeJson(it.first) + "\":" + it.second._toJson() + ",";
 
             resultStr[resultStr.size() - 1] = '}';
             return resultStr;
@@ -1104,7 +1243,7 @@ std::string Variant::_toJson(int& intend) const
         return "null";
 
     case Type::Number:
-        return std::abs(pData_.numberValue - (int64_t)pData_.numberValue) < std::numeric_limits<double>::epsilon() ? std::to_string((int64_t)pData_.numberValue) : std::to_string(pData_.numberValue);
+        return JsonSerializationInternal::numberToJson(pData_.numberValue);
 
     case Type::Bool:
         return pData_.boolValue ? "true" : "false";
@@ -1132,8 +1271,7 @@ std::string Variant::_toJson(int& intend) const
             }
 
             intend -= 4;
-            resultStr.pop_back();
-            resultStr.pop_back();
+            resultStr.erase(resultStr.size() - endLineStr.size() - 1); // trailing ",<endLine>"
             resultStr += endLineStr + std::string(intend, ' ') + "]";
             return resultStr;
         }
@@ -1157,7 +1295,7 @@ std::string Variant::_toJson(int& intend) const
                 if (intend > 0)
                     resultStr += std::string(intend, ' ');
 
-                resultStr += "\"" + it.first + "\": " + it.second._toJson(intend) + ",";
+                resultStr += "\"" + JsonSerializationInternal::escapeJson(it.first) + "\": " + it.second._toJson(intend) + ",";
             }
 
             intend -= 4;

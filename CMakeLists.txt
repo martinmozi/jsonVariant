@@ -36,7 +36,6 @@ endif()
 
 set_target_properties(PROPERTIES VERSION "${PROJECT_VERSION}")
 install(FILES ${CMAKE_SOURCE_DIR}/include/jsonVariant.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES ${CMAKE_SOURCE_DIR}/include/jsonVariant.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(TARGETS jsonVariant
     EXPORT jsonVariantTargets
     LIBRARY DESTINATION lib
