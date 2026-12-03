@@ -21,12 +21,11 @@ int main()
     JsonSerialization::VariantVector playersVector;
     for (const Team::Player & player : team.players)
     {
-        playersVector.push_back(std::move(
-        JsonSerialization::VariantMap
+        playersVector.push_back(JsonSerialization::VariantMap
         {
             { "name", player.name },
             { "averageScoring", player.averageScoring }
-        }));
+        });
     }
 
     JsonSerialization::VariantMap variantMap
@@ -34,11 +33,11 @@ int main()
         {"id",  team.id},
         {"coach", team.coach},
         {"assistant", nullptr},
-        {"address", std::move(JsonSerialization::VariantMap
+        {"address", JsonSerialization::VariantMap
             {
                 {"city", team.address.city},
                 {"country", team.address.country},
-            })
+            }
         },
         {"players", playersVector},
         {"identificators", team.identificators}

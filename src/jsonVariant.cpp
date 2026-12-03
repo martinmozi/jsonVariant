@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <ostream>
+#include <type_traits>
+#include <utility>
 
 // Platform-specific newline string
 #ifdef _WIN32
@@ -24,10 +27,6 @@ namespace JsonSerializationInternal
 {
     namespace
     {
-        inline bool isIgnorable(char d) {
-            return d == ' ' || d == '\n' || d == '\t' || d == '\r';
-        }
-
         inline bool isInteger(double d)
         {
             return d == std::floor(d) && d >= std::numeric_limits<int>::min() && d <= std::numeric_limits<int>::max();
@@ -156,6 +155,51 @@ namespace JsonSerializationInternal
                 out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
                 out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
             }
+        }
+
+        // patterns come from the schema, so they are compiled once and cached
+        const std::regex& cachedPattern(const std::string& pattern)
+        {
+            static std::mutex cacheMutex;
+            static std::map<std::string, std::regex> cache;
+
+            std::lock_guard<std::mutex> lock(cacheMutex);
+            auto it = cache.find(pattern);
+            if (it == cache.end())
+                it = cache.emplace(pattern, std::regex(pattern)).first;
+
+            return it->second;
+        }
+
+        // nullptr for formats which are not checked
+        const std::regex* formatRegex(const std::string& format)
+        {
+            if (format == "email")
+            {
+                static const std::regex expr(R"((?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21\x23-\x5b\x5d-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\[(?:(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9]))\.){3}(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9])|[a-z0-9-]*[a-z0-9]:(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21-\x5a\x53-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])+)\]))");
+                return &expr;
+            }
+
+            if (format == "hostname")
+            {
+                static const std::regex expr(R"(^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]*[a-zA-Z0-9])\.)*([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9\-]*[A-Za-z0-9])$)");
+                return &expr;
+            }
+
+            if (format == "ipv4")
+            {
+                static const std::regex expr(R"(^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$)");
+                return &expr;
+            }
+
+            if (format == "ipv6")
+            {
+                static const std::regex expr(R"((([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])))");
+                return &expr;
+            }
+
+            // todo date-time, date, time, uri, json-pointer
+            return nullptr;
         }
     }
 
@@ -778,46 +822,15 @@ namespace JsonSerializationInternal
             throw std::runtime_error(std::string("Too long string: ") + value);
 
         const Variant* pPattern = valueFromMap(schemaVariantMap, "pattern", Type::String, false);
-        if (pPattern)
-        {
-            std::regex expr(pPattern->toString());
-            std::smatch sm;
-            if (!std::regex_match(value, sm, expr))
-                throw std::runtime_error(std::string("String doesn't match the pattern: ") + pPattern->toString());
-        }
+        if (pPattern && !std::regex_match(value, cachedPattern(pPattern->toString())))
+            throw std::runtime_error(std::string("String doesn't match the pattern: ") + pPattern->toString());
 
         const Variant* pFormat = valueFromMap(schemaVariantMap, "format", Type::String, false);
         if (pFormat)
         {
-            // todo test and finish this
-            std::string exprStr;
-            const std::string& format = pFormat->toString();
-            if (format == "date-time")
-                exprStr = ""; //todo
-            else if (format == "date")
-                exprStr = ""; //todo
-            else if (format == "time")
-                exprStr = ""; //todo
-            else if (format == "email")
-                exprStr = R"((?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21\x23-\x5b\x5d-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\[(?:(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9]))\.){3}(?:(2(5[0-5]|[0-4][0-9])|1[0-9][0-9]|[1-9]?[0-9])|[a-z0-9-]*[a-z0-9]:(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21-\x5a\x53-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])+)\])";
-            else if (format == "hostname")
-                exprStr = R"(^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]*[a-zA-Z0-9])\.)*([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9\-]*[A-Za-z0-9])$");
-            else if (format == "ipv4")
-                exprStr = R"(^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$)";
-            else if (format == "ipv6")
-                exprStr = R"((([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])))";
-            else if (format == "uri")
-                exprStr = ""; //todo
-            else if (format == "json-pointer") // todo consider this
-                exprStr = "";
-
-            if (!exprStr.empty())
-            {
-                std::regex expr(exprStr);
-                std::smatch sm;
-                if (!std::regex_match(value, sm, expr))
-                    throw std::runtime_error(std::string("String doesn't match the format pattern: ") + format);
-            }
+            const std::regex* pFormatRegex = formatRegex(pFormat->toString());
+            if (pFormatRegex && !std::regex_match(value, *pFormatRegex))
+                throw std::runtime_error(std::string("String doesn't match the format pattern: ") + pFormat->toString());
         }
     }
 
@@ -932,16 +945,14 @@ bool Variant::fromJson(const std::string& jsonStr, const std::string& jsonSchema
     return true;
 }
 
+
 Variant::Variant()
 {
-    type_ = Type::Empty;
-    pData_.pData = nullptr;
 }
 
 Variant::Variant(std::nullptr_t)
+    : data_(std::in_place_type<std::nullptr_t>, nullptr)
 {
-    type_ = Type::Null;
-    pData_.pData = nullptr;
 }
 
 Variant::Variant(int value)
@@ -950,186 +961,122 @@ Variant::Variant(int value)
 }
 
 Variant::Variant(double value)
+    : data_(std::in_place_type<double>, value)
 {
-    type_ = Type::Number;
-    pData_.numberValue = value;
 }
 
 Variant::Variant(bool value)
+    : data_(std::in_place_type<bool>, value)
 {
-    type_ = Type::Bool;
-    pData_.boolValue = value;
 }
 
 Variant::Variant(const char* value)
-: Variant(std::move(std::string(value)))
+    : data_(std::in_place_type<std::string>, value)
 {
 }
 
 Variant::Variant(const std::string& value)
+    : data_(std::in_place_type<std::string>, value)
 {
-    type_ = Type::String;
-    pData_.pData = new std::string(value);
 }
 
 Variant::Variant(std::string&& value) noexcept
+    : data_(std::in_place_type<std::string>, std::move(value))
 {
-    type_ = Type::String;
-    pData_.pData = new std::string(std::move(value));
 }
 
 Variant::Variant(const VariantVector& value)
+    : data_(std::in_place_type<VariantVector>, value)
 {
-    type_ = Type::Vector;
-    pData_.pData = new VariantVector(value);
 }
 
 Variant::Variant(VariantVector&& value) noexcept
+    : data_(std::in_place_type<VariantVector>, std::move(value))
 {
-    type_ = Type::Vector;
-    pData_.pData = new VariantVector(std::move(value));
 }
 
 Variant::Variant(const VariantMap& value)
+    : data_(std::in_place_type<VariantMap>, value)
 {
-    type_ = Type::Map;
-    pData_.pData = new VariantMap(value);
 }
 
 Variant::Variant(VariantMap&& value) noexcept
+    : data_(std::in_place_type<VariantMap>, std::move(value))
 {
-    type_ = Type::Map;
-    pData_.pData = new VariantMap(std::move(value));
 }
 
-Variant::Variant(const Variant& value)
-{
-    copyAll(value);
-}
+Variant::Variant(const Variant& value) = default;
 
+// moved-from variant is left Empty
 Variant::Variant(Variant&& value) noexcept
+    : data_(std::exchange(value.data_, std::monostate{}))
 {
-    moveAll(std::move(value));
 }
 
-Variant& Variant::operator=(const Variant& value)
+Variant& Variant::operator=(const Variant& value) = default;
+
+Variant& Variant::operator=(Variant&& value) noexcept
 {
-    if (this != &value)
-    {
-        clear();
-        copyAll(value);
-    }
+    data_ = std::exchange(value.data_, std::monostate{});
     return *this;
 }
 
 bool Variant::operator==(const Variant& r) const
 {
-    if (type_ != r.type_)
-        return false;
-
-    switch (type_)
-    {
-    case Type::Empty:
-    case Type::Null:
-        return true;
-
-    case Type::Number:
-        return pData_.numberValue == r.pData_.numberValue;
-
-    case Type::Bool:
-        return pData_.boolValue == r.pData_.boolValue;
-
-    case Type::String:
-        return *((const std::string*)pData_.pData) == *((const std::string*)r.pData_.pData);
-
-    case Type::Vector:
-        return *((const VariantVector*)pData_.pData) == *((const VariantVector*)r.pData_.pData);
-
-    case Type::Map:
-        return *((const VariantMap*)pData_.pData) == *((const VariantMap*)r.pData_.pData);
-
-    default:
-        return false;
-    }
-}
-
-Variant& Variant::operator=(Variant&& value)noexcept
-{
-    if (this != &value)
-    {
-        clear();
-        moveAll(std::move(value));
-    }
-
-    return *this;
-}
-
-Variant::~Variant()
-{
-    clear();
+    return data_ == r.data_;
 }
 
 Type Variant::type() const
 {
-    return type_;
+    return static_cast<Type>(data_.index());
 }
 
 bool Variant::isEmpty() const
 {
-    return (type_ == Type::Empty);
+    return std::holds_alternative<std::monostate>(data_);
 }
 
 bool Variant::isNull() const
 {
-    return (type_ == Type::Null);
+    return std::holds_alternative<std::nullptr_t>(data_);
+}
+
+template<typename T> const T& Variant::get(const char* errorMessage) const
+{
+    if (const T* pValue = std::get_if<T>(&data_))
+        return *pValue;
+
+    throw std::runtime_error(errorMessage);
 }
 
 int Variant::toInt() const
 {
-    if (type_ == Type::Number)
-        return (int)pData_.numberValue;
-
-    throw std::runtime_error("Not integer in variant");
+    return (int)get<double>("Not integer in variant");
 }
 
 double Variant::toNumber() const
 {
-    if (type_ == Type::Number)
-        return pData_.numberValue;
-
-    throw std::runtime_error("Not number in variant");
+    return get<double>("Not number in variant");
 }
 
 bool Variant::toBool() const
 {
-    if (type_ == Type::Bool)
-        return pData_.boolValue;
-
-    throw std::runtime_error("Not bool in variant");
+    return get<bool>("Not bool in variant");
 }
 
 const std::string& Variant::toString() const
 {
-    if (type_ == Type::String)
-        return *(std::string*)pData_.pData;
-
-    throw std::runtime_error("Not string in variant");
+    return get<std::string>("Not string in variant");
 }
 
 const VariantVector& Variant::toVector() const
 {
-    if (type_ == Type::Vector)
-        return *(VariantVector*)pData_.pData;
-
-    throw std::runtime_error("Not vector in variant");
+    return get<VariantVector>("Not vector in variant");
 }
 
 const VariantMap& Variant::toMap() const
 {
-    if (type_ == Type::Map)
-        return *(VariantMap*)pData_.pData;
-
-    throw std::runtime_error("Not map in variant");
+    return get<VariantMap>("Not map in variant");
 }
 
 std::string Variant::toJson(bool pretty/* = false*/) const
@@ -1141,107 +1088,33 @@ std::string Variant::toJson(bool pretty/* = false*/) const
     return _toJson();
 }
 
-void Variant::clear()
-{
-    switch (type_)
-    {
-    case Type::Number:
-    case Type::Bool:
-        break;
-
-    case Type::String:
-    {
-        std::string* pString = (std::string*)pData_.pData;
-        delete pString;
-    }
-    break;
-
-    case Type::Vector:
-        delete (VariantVector*)pData_.pData;
-        break;
-
-    case Type::Map:
-        delete (VariantMap*)pData_.pData;
-        break;
-
-    default:
-        break;
-    }
-
-    pData_.pData = nullptr;
-    type_ = Type::Empty;
-}
-
-void Variant::copyAll(const Variant& value)
-{
-    type_ = value.type_;
-    pData_.pData = nullptr;
-    switch (type_)
-    {
-    case Type::Null:
-        pData_.pData = nullptr;
-        break;
-
-    case Type::Number:
-        pData_.numberValue = value.pData_.numberValue;
-        break;
-
-    case Type::Bool:
-        pData_.boolValue = value.pData_.boolValue;
-        break;
-
-    case Type::String:
-        pData_.pData = new std::string(*(std::string*)value.pData_.pData);
-        break;
-
-    case Type::Vector:
-        pData_.pData = new VariantVector(*((VariantVector*)value.pData_.pData));
-        break;
-
-    case Type::Map:
-        pData_.pData = new VariantMap(*((VariantMap*)value.pData_.pData));
-        break;
-
-    default:
-        break;
-    }
-}
-
-void Variant::moveAll(Variant&& value) noexcept
-{
-    pData_ = value.pData_;
-    type_ = value.type_;
-    value.pData_.pData = nullptr;
-    value.type_ = Type::Empty;
-}
-
 std::string Variant::_toJson() const
 {
-    switch (type_)
+    switch (type())
     {
     case Type::Null:
         return "null";
 
     case Type::Number:
-        return JsonSerializationInternal::numberToJson(pData_.numberValue);
+        return JsonSerializationInternal::numberToJson(std::get<double>(data_));
 
     case Type::Bool:
-        return pData_.boolValue ? "true" : "false";
+        return std::get<bool>(data_) ? "true" : "false";
 
     case Type::String:
-        return std::string("\"") + JsonSerializationInternal::escapeJson(*((std::string*)pData_.pData)) + "\"";
+        return std::string("\"") + JsonSerializationInternal::escapeJson(std::get<std::string>(data_)) + "\"";
 
     case Type::Vector:
     {
-        VariantVector* pJsonVariantVector = (VariantVector*)pData_.pData;
-        if (pJsonVariantVector->empty())
+        const VariantVector& jsonVariantVector = std::get<VariantVector>(data_);
+        if (jsonVariantVector.empty())
         {
             return "[]";
         }
         else
         {
             std::string resultStr("[");
-            for (Variant& jsonVariant : *pJsonVariantVector)
+            for (const Variant& jsonVariant : jsonVariantVector)
                 resultStr += jsonVariant._toJson() + ",";
 
             resultStr[resultStr.size() - 1] = ']';
@@ -1252,15 +1125,15 @@ std::string Variant::_toJson() const
 
     case Type::Map:
     {
-        VariantMap* pJsonVariantMap = (VariantMap*)pData_.pData;
-        if (pJsonVariantMap->empty())
+        const VariantMap& jsonVariantMap = std::get<VariantMap>(data_);
+        if (jsonVariantMap.empty())
         {
             return "{}";
         }
         else
         {
             std::string resultStr("{");
-            for (auto& it : *pJsonVariantMap)
+            for (const auto& it : jsonVariantMap)
                 resultStr += "\"" + JsonSerializationInternal::escapeJson(it.first) + "\":" + it.second._toJson() + ",";
 
             resultStr[resultStr.size() - 1] = '}';
@@ -1278,24 +1151,24 @@ std::string Variant::_toJson() const
 
 std::string Variant::_toJson(int& intend) const
 {
-    switch (type_)
+    switch (type())
     {
     case Type::Null:
         return "null";
 
     case Type::Number:
-        return JsonSerializationInternal::numberToJson(pData_.numberValue);
+        return JsonSerializationInternal::numberToJson(std::get<double>(data_));
 
     case Type::Bool:
-        return pData_.boolValue ? "true" : "false";
+        return std::get<bool>(data_) ? "true" : "false";
 
     case Type::String:
-        return std::string("\"") + JsonSerializationInternal::escapeJson(*((std::string*)pData_.pData)) + "\"";
+        return std::string("\"") + JsonSerializationInternal::escapeJson(std::get<std::string>(data_)) + "\"";
 
     case Type::Vector:
     {
-        VariantVector* pJsonVariantVector = (VariantVector*)pData_.pData;
-        if (pJsonVariantVector->empty())
+        const VariantVector& jsonVariantVector = std::get<VariantVector>(data_);
+        if (jsonVariantVector.empty())
         {
             return "[]";
         }
@@ -1303,7 +1176,7 @@ std::string Variant::_toJson(int& intend) const
         {
             intend += 4;
             std::string resultStr("[" + endLineStr);
-            for (Variant& jsonVariant : *pJsonVariantVector)
+            for (const Variant& jsonVariant : jsonVariantVector)
             {
                 if (intend > 0)
                     resultStr += std::string(intend, ' ');
@@ -1321,8 +1194,8 @@ std::string Variant::_toJson(int& intend) const
 
     case Type::Map:
     {
-        VariantMap* pJsonVariantMap = (VariantMap*)pData_.pData;
-        if (pJsonVariantMap->empty())
+        const VariantMap& jsonVariantMap = std::get<VariantMap>(data_);
+        if (jsonVariantMap.empty())
         {
             return "{}";
         }
@@ -1330,7 +1203,7 @@ std::string Variant::_toJson(int& intend) const
         {
             std::string resultStr("{");
             intend += 4;
-            for (auto& it : *pJsonVariantMap)
+            for (const auto& it : jsonVariantMap)
             {
                 resultStr += endLineStr;
                 if (intend > 0)
@@ -1356,32 +1229,20 @@ std::string Variant::_toJson(int& intend) const
 
 void Variant::_value(int& val) const
 {
-    if (type_ == Type::Number)
-        val = (int)pData_.numberValue;
-    else
-        throw std::runtime_error("Not integer in variant");
-
+    val = (int)get<double>("Not integer in variant");
 }
+
 void Variant::_value(double& val) const
 {
-    if (type_ == Type::Number)
-        val = pData_.numberValue;
-    else
-        throw std::runtime_error("Not number in variant");
+    val = get<double>("Not number in variant");
 }
 
 void Variant::_value(bool& val) const
 {
-    if (type_ == Type::Bool)
-        val = pData_.boolValue;
-    else
-        throw std::runtime_error("Not bool in variant");
+    val = get<bool>("Not bool in variant");
 }
 
 void Variant::_value(std::string& val) const
 {
-    if (type_ == Type::String)
-        val = *((std::string*)pData_.pData);
-    else
-        throw std::runtime_error("Not string in variant");
+    val = get<std::string>("Not string in variant");
 }

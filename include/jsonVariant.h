@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <variant>
+#include <cstddef>
 
 namespace JsonSerialization
 {
@@ -61,15 +63,7 @@ namespace JsonSerialization
     class Variant
     {
     private:
-        union PDATA
-        {
-            bool boolValue;
-            double numberValue;
-            void* pData;
-        };
-
-        PDATA pData_;
-        Type type_;
+        std::variant<std::monostate, std::nullptr_t, double, bool, std::string, VariantVector, VariantMap> data_;
 
     public:
         Variant();
@@ -88,15 +82,15 @@ namespace JsonSerialization
         Variant(Variant&& value) noexcept;
         template <typename T> Variant(const std::vector<T> &value)
         {
-            JsonSerialization::VariantVector *pVector = new JsonSerialization::VariantVector;
+            VariantVector variantVector;
+            variantVector.reserve(value.size());
             for (const auto &v : value)
-                pVector->push_back(v);
+                variantVector.push_back(v);
 
-            type_ = JsonSerialization::Type::Vector;
-            pData_.pData = pVector;
+            data_.emplace<VariantVector>(std::move(variantVector));
         }
 
-        ~Variant();
+        ~Variant() = default;
 
         Variant& operator=(const Variant& value);
         Variant& operator=(Variant&& value) noexcept;
@@ -141,9 +135,7 @@ namespace JsonSerialization
         static bool fromJson(const std::string& jsonStr, const std::string& jsonSchema, Variant& jsonVariant, std::string* errorStr = nullptr);
         
     private:
-        void clear();
-        void copyAll(const Variant& value);
-        void moveAll(Variant &&value) noexcept;
+        template<typename T> const T& get(const char* errorMessage) const;
         std::string _toJson() const;
         std::string _toJson(int& intend) const;
         void _value(int& val) const;
