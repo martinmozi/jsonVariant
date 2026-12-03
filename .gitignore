@@ -1,2 +1,6 @@
 .vscode
 build
+build-win
+.clangd
+.vs
+CMakeSettings.json

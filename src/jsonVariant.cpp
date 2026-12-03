@@ -859,12 +859,15 @@ namespace JsonSerializationInternal
 
     void SchemaValidator::compareInteger(const VariantMap& schemaVariantMap, const Variant& jsonVariant)
     {
-        compareNumber(schemaVariantMap, jsonVariant);
+        if (jsonVariant.type() != Type::Number)
+            throw std::runtime_error("Expected numeric value");
 
         // json schema integer is any number without fraction, not limited to the int range
         const double value = jsonVariant.toNumber();
         if (value != std::floor(value))
             throw std::runtime_error("Expected integer value");
+
+        compareNumber(schemaVariantMap, jsonVariant);
     }
 
     void SchemaValidator::checkBoolean(const Variant& jsonVariant)
