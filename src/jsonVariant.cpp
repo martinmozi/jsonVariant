@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <limits>
 #include <ostream>
-#include <set>
 
 // Platform-specific newline string
 #ifdef _WIN32
@@ -59,6 +58,12 @@ namespace JsonSerializationInternal
                 }
             }
             return out;
+        }
+
+        // number of code points, UTF-8 continuation bytes are not counted
+        size_t utf8Length(const std::string& s)
+        {
+            return std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; });
         }
 
         inline bool isNumberChar(char c)
@@ -190,6 +195,8 @@ namespace JsonSerializationInternal
         static void compareInteger(const VariantMap& schemaVariantMap, const Variant& jsonVariant);
         static void checkBoolean(const Variant& jsonVariant);
         static void checkNull(const Variant& jsonVariant);
+        static void checkEnum(const VariantVector& enumVariantVector, const Variant& jsonVariant);
+        static void checkConst(const Variant& constVariant, const Variant& jsonVariant);
         static const VariantMap& fromRef(const std::string& refPath, const VariantMap& wholeSchemaVariantMap);
         static std::vector<std::string> tokenize(const std::string& str, char delim);
     };
@@ -562,7 +569,20 @@ namespace JsonSerializationInternal
 
     void SchemaValidator::compare(const VariantMap& schemaVariantMap, const Variant& jsonVariant, const VariantMap& wholeSchemaVariantMap)
     {
-        // todo enum and const - not implemented
+        const Variant* pEnum = valueFromMap(schemaVariantMap, "enum", Type::Vector, false);
+        if (pEnum)
+            checkEnum(pEnum->toVector(), jsonVariant);
+
+        // const may hold a value of any type, so valueFromMap can't be used
+        const auto constIt = schemaVariantMap.find("const");
+        const bool hasConst = constIt != schemaVariantMap.end();
+        if (hasConst)
+            checkConst(constIt->second, jsonVariant);
+
+        // enum and const fully constrain the value, so type is optional
+        if ((pEnum || hasConst) && !schemaVariantMap.contains("type") && !schemaVariantMap.contains("$ref"))
+            return;
+
         bool isRef = false;
         const std::string& typeStr = valueFromMap(schemaVariantMap, "type", Type::String, true, &isRef)->toString();
         if (isRef)
@@ -608,34 +628,34 @@ namespace JsonSerializationInternal
 
     void SchemaValidator::compareMap(const VariantMap& schemaVariantMap, const Variant& jsonVariant, const VariantMap& wholeSchemaVariantMap)
     {
-        std::set<std::string> required;
-        const VariantMap& propertiesVariantMap = valueFromMap(schemaVariantMap, "properties", Type::Map, true)->toMap();
-        const Variant* pRequiredVariant = valueFromMap(schemaVariantMap, "required", Type::Vector, false);
-        if (pRequiredVariant)
-        {
-            const VariantVector& requiredVariantVector = pRequiredVariant->toVector();
-            for (const auto& v : requiredVariantVector)
-                required.insert(v.toString());
-        }
         if (jsonVariant.type() != Type::Map)
             throw std::runtime_error("Map required");
 
         const VariantMap& jsonVariantMap = jsonVariant.toMap();
-        for (const auto& it : propertiesVariantMap)
+
+        // required is independent of properties, it may list keys not described there
+        const Variant* pRequiredVariant = valueFromMap(schemaVariantMap, "required", Type::Vector, false);
+        if (pRequiredVariant)
         {
-            if (it.second.type() != Type::Map)
-                throw std::runtime_error(std::string("Missing map for key: ") + it.first);
-
-            auto iter = jsonVariantMap.find(it.first);
-            if (iter == jsonVariantMap.end())
+            for (const auto& v : pRequiredVariant->toVector())
             {
-                if (required.find(it.first) != required.end())
-                    throw std::runtime_error(std::string("Missing key in map: ") + it.first);
-
-                continue;
+                if (!jsonVariantMap.contains(v.toString().c_str()))
+                    throw std::runtime_error(std::string("Missing key in map: ") + v.toString());
             }
+        }
 
-            compare(it.second.toMap(), iter->second, wholeSchemaVariantMap);
+        const Variant* pPropertiesVariant = valueFromMap(schemaVariantMap, "properties", Type::Map, false);
+        if (pPropertiesVariant)
+        {
+            for (const auto& it : pPropertiesVariant->toMap())
+            {
+                if (it.second.type() != Type::Map)
+                    throw std::runtime_error(std::string("Missing map for key: ") + it.first);
+
+                const auto iter = jsonVariantMap.find(it.first);
+                if (iter != jsonVariantMap.end())
+                    compare(it.second.toMap(), iter->second, wholeSchemaVariantMap);
+            }
         }
 
         const Variant* pMinProperties = valueFromMap(schemaVariantMap, "minProperties", Type::Number, false);
@@ -653,38 +673,39 @@ namespace JsonSerializationInternal
 
     void SchemaValidator::compareVector(const VariantMap& schemaVariantMap, const Variant& jsonVariant, const VariantMap& wholeSchemaVariantMap)
     {
+        // without items any content of the vector is allowed
         const auto it = schemaVariantMap.find("items");
-        if (it == schemaVariantMap.end())
-            throw std::runtime_error("Expected items for schema vector");
-
         const VariantMap* pSchemaVariantMap = nullptr;
         const VariantVector* pSchemaVariantVector = nullptr;
-        if (it->second.type() == Type::Map)
+        if (it != schemaVariantMap.end())
         {
-            pSchemaVariantMap = &it->second.toMap();
-        }
-        else if (it->second.type() == Type::Vector)
-        {
-            const auto& schemaVariantVector = it->second.toVector();
-            if (schemaVariantVector.empty())
-                throw std::runtime_error("Expected non empty schema vector");
-
-            if (schemaVariantVector.size() == 1)
+            if (it->second.type() == Type::Map)
             {
-                const auto& schVariant = schemaVariantVector[0];
-                if (schVariant.type() != Type::Map)
-                    throw std::runtime_error("Expected map for items vector in schema");
+                pSchemaVariantMap = &it->second.toMap();
+            }
+            else if (it->second.type() == Type::Vector)
+            {
+                const auto& schemaVariantVector = it->second.toVector();
+                if (schemaVariantVector.empty())
+                    throw std::runtime_error("Expected non empty schema vector");
 
-                pSchemaVariantMap = &schVariant.toMap();
+                if (schemaVariantVector.size() == 1)
+                {
+                    const auto& schVariant = schemaVariantVector[0];
+                    if (schVariant.type() != Type::Map)
+                        throw std::runtime_error("Expected map for items vector in schema");
+
+                    pSchemaVariantMap = &schVariant.toMap();
+                }
+                else
+                {
+                    pSchemaVariantVector = &schemaVariantVector;
+                }
             }
             else
             {
-                pSchemaVariantVector = &schemaVariantVector;
+                throw std::runtime_error("Expected map or vector for items in schema");
             }
-        }
-        else
-        {
-            throw std::runtime_error("Expected map or vector for items in schema");
         }
 
         if (jsonVariant.type() != Type::Vector)
@@ -747,12 +768,13 @@ namespace JsonSerializationInternal
             throw std::runtime_error("Expected string value");
 
         const std::string& value = jsonVariant.toString();
+        const int length = (int)utf8Length(value);
         const Variant* pMinLength = valueFromMap(schemaVariantMap, "minLength", Type::Number, false);
-        if (pMinLength && pMinLength->toInt() > (int)value.size())
+        if (pMinLength && pMinLength->toInt() > length)
             throw std::runtime_error(std::string("Too short string: ") + value);
 
         const Variant* pMaxLength = valueFromMap(schemaVariantMap, "maxLength", Type::Number, false);
-        if (pMaxLength && pMaxLength->toInt() < (int)value.size())
+        if (pMaxLength && pMaxLength->toInt() < length)
             throw std::runtime_error(std::string("Too long string: ") + value);
 
         const Variant* pPattern = valueFromMap(schemaVariantMap, "pattern", Type::String, false);
@@ -824,20 +846,24 @@ namespace JsonSerializationInternal
         const Variant* pMultipleOf = valueFromMap(schemaVariantMap, "multipleOf", Type::Number, false);
         if (pMultipleOf)
         {
-            double multipleOf = pMultipleOf->toNumber();
-            if (!isInteger(multipleOf) || multipleOf <= 0)
-                throw std::runtime_error("Multiple of has to be an positive number");
+            const double multipleOf = pMultipleOf->toNumber();
+            if (multipleOf <= 0)
+                throw std::runtime_error("Multiple of has to be a positive number");
 
-            if (!isInteger(value / multipleOf))
+            // relative tolerance, e.g. 0.3 / 0.1 gives 2.9999999999999996
+            const double quotient = value / multipleOf;
+            if (std::fabs(quotient - std::round(quotient)) > 1e-12 * std::max(1.0, std::fabs(quotient)))
                 throw std::runtime_error("Multiple of division must be an integer");
-
         }
     }
 
     void SchemaValidator::compareInteger(const VariantMap& schemaVariantMap, const Variant& jsonVariant)
     {
         compareNumber(schemaVariantMap, jsonVariant);
-        if (!isInteger(jsonVariant.toNumber()))
+
+        // json schema integer is any number without fraction, not limited to the int range
+        const double value = jsonVariant.toNumber();
+        if (value != std::floor(value))
             throw std::runtime_error("Expected integer value");
     }
 
@@ -851,6 +877,18 @@ namespace JsonSerializationInternal
     {
         if (jsonVariant.type() != Type::Null)
             throw std::runtime_error("Expected null value");
+    }
+
+    void SchemaValidator::checkEnum(const VariantVector& enumVariantVector, const Variant& jsonVariant)
+    {
+        if (std::find(enumVariantVector.begin(), enumVariantVector.end(), jsonVariant) == enumVariantVector.end())
+            throw std::runtime_error("Value is not one of the enum values");
+    }
+
+    void SchemaValidator::checkConst(const Variant& constVariant, const Variant& jsonVariant)
+    {
+        if (!(constVariant == jsonVariant))
+            throw std::runtime_error("Value is not equal to the const value");
     }
 }
 
